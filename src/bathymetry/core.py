@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import warnings
+import json
+from shapely.geometry import shape, mapping, box, Point
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +13,6 @@ import utm
 import xarray as xr
 from pyproj import Transformer
 from scipy.interpolate import griddata
-from scipy.spatial import Delaunay, QhullError
 
 from .logging_utils import default_logger
 from .plotting import (
@@ -80,7 +81,7 @@ class Bathymetry:
         suffix = path.suffix.lower()
 
         if suffix == ".nc":
-            dataset = xr.open_dataset(path, decode_cf=False)
+            dataset = xr.open_dataset(path)
         elif suffix in {".dat", ".xyz", ".txt"}:
             data = np.loadtxt(path, delimiter=delimiter)
             if data.ndim != 2 or data.shape[1] < 3:
@@ -108,7 +109,7 @@ class Bathymetry:
         if value_nan is not None:
             dataset["elevation"] = dataset["elevation"].where(dataset["elevation"] != value_nan)
 
-        self.ds = dataset
+        self.ds = self._normalize_spatial_dimensions(dataset)
         self._log_dataset_summary("Loaded dataset")
 
     def load_url(self, url_path: str) -> None:
@@ -118,7 +119,7 @@ class Bathymetry:
             raise ValueError("`url_path` must be a non-empty string.")
 
         self.logger.info("Loading remote dataset %s", url_path)
-        self.ds = xr.open_dataset(url_path)
+        self.ds = self._normalize_spatial_dimensions(xr.open_dataset(url_path))
         self._log_dataset_summary("Loaded remote dataset")
 
     def crop(self, lon_min: float, lat_min: float, lon_max: float, lat_max: float) -> None:
@@ -252,6 +253,8 @@ class Bathymetry:
                 "A grid can only be created from an `elevation` variable with a single `point` dimension."
             )
 
+        if "merge_domains" in self.ds.attrs:
+            raise ValueError("Use interpolated_grid() to create a separate model product")
         elevation_attrs = self.ds.elevation.attrs.copy()
         dataset_attrs = self.ds.attrs.copy()
         grid_lon, grid_lat, elevation_grid = self._interpolate_to_grid(
@@ -294,6 +297,8 @@ class Bathymetry:
         """Save the current dataset as a three-column text file."""
 
         validate_loaded_dataset(self.ds)
+        if "merge_domains" in self.ds.attrs:
+            raise ValueError("XYZ cannot preserve domains; use save_nc")
         lat = self.ds.lat.values
         lon = self.ds.lon.values
         elevation = self.ds.elevation.values
@@ -316,15 +321,14 @@ class Bathymetry:
         np.savetxt(file_path, output, fmt="%.10f")
         self.logger.info("Saved XYZ bathymetry to %s", file_path)
 
-    def merge(self, detail: "Bathymetry", method: str = "nearest") -> "Bathymetry":
-        """Merge valid detail elevations onto the current dataset.
+    def merge(self, detail: "Bathymetry", method: str = "nearest", *, scope=None, holes=None) -> "Bathymetry":
+        """Overlay original samples without interpolation.
 
-        Parameters
-        ----------
-        detail : Bathymetry
-            Higher-detail dataset to overlay on the current bathymetry.
-        method : str, default="nearest"
-            Interpolation method passed to :meth:`xarray.Dataset.interp`.
+        scope: Shapely geometry or GeoJSON, including empty areas to erase.
+        holes: explicit empty geometry inside scope. Polygon interior rings in
+        scope instead mean areas OUTSIDE scope, where the base is retained.
+        Grids default to the closed rectangle between axis extrema; scattered
+        data require scope. method is retained for call compatibility, unused.
         """
 
         if not isinstance(detail, Bathymetry):
@@ -332,9 +336,11 @@ class Bathymetry:
 
         validate_loaded_dataset(self.ds)
         validate_loaded_dataset(detail.ds)
+        base_dataset = self._normalize_spatial_dimensions(self.ds)
+        detail_dataset = self._normalize_spatial_dimensions(detail.ds)
 
         required = {"lon", "lat", "elevation"}
-        for dataset_name, dataset in (("base", self.ds), ("detail", detail.ds)):
+        for dataset_name, dataset in (("base", base_dataset), ("detail", detail_dataset)):
             missing = required.difference(dataset.variables)
             if missing:
                 raise ValueError(f"The {dataset_name} dataset is missing required variables: {sorted(missing)}.")
@@ -358,92 +364,56 @@ class Bathymetry:
                 if dataset.elevation.dims == ("lat", "lon") and np.unique(values).size != values.size:
                     raise ValueError(f"The {dataset_name} `{coordinate_name}` coordinate must contain unique values.")
 
-        base_crs = self.ds.attrs.get("crs")
-        detail_crs = detail.ds.attrs.get("crs")
+        base_crs = base_dataset.attrs.get("crs")
+        detail_crs = detail_dataset.attrs.get("crs")
         if base_crs is not None and detail_crs is not None and base_crs != detail_crs:
             raise ValueError(f"Cannot merge datasets with different CRS values: {base_crs!r} and {detail_crs!r}.")
 
         overlaps = (
-            float(self.ds.lon.min()) <= float(detail.ds.lon.max())
-            and float(detail.ds.lon.min()) <= float(self.ds.lon.max())
-            and float(self.ds.lat.min()) <= float(detail.ds.lat.max())
-            and float(detail.ds.lat.min()) <= float(self.ds.lat.max())
+            float(base_dataset.lon.min()) <= float(detail_dataset.lon.max())
+            and float(detail_dataset.lon.min()) <= float(base_dataset.lon.max())
+            and float(base_dataset.lat.min()) <= float(detail_dataset.lat.max())
+            and float(detail_dataset.lat.min()) <= float(base_dataset.lat.max())
         )
         if not overlaps:
             raise ValueError("The base and detail datasets do not overlap.")
 
-        if detail.ds.elevation.dims == ("point",):
-            return self._merge_point_detail(detail)
+        if scope is None:
+            if detail_dataset.elevation.dims == ("point",):
+                raise ValueError("Scattered detail requires explicit scope geometry; specify holes too.")
+            scope = box(float(detail_dataset.lon.min()), float(detail_dataset.lat.min()),
+                        float(detail_dataset.lon.max()), float(detail_dataset.lat.max()))
+        scope = shape(scope) if isinstance(scope, dict) else scope
+        holes = shape(holes) if isinstance(holes, dict) else holes
+        if scope.is_empty or not scope.is_valid or (holes is not None and not holes.is_valid):
+            raise ValueError("Invalid scope or holes geometry")
+        bx, by, bz = self._dataset_as_points(base_dataset)
+        dx, dy, dz = self._dataset_as_points(detail_dataset)
+        if not all(scope.covers(Point(x, y)) for x, y in zip(dx, dy)):
+            raise ValueError("Detail coordinates must lie inside scope")
+        keep = np.array([not scope.covers(Point(x, y)) for x, y in zip(bx, by)])
+        dz = dz.copy()
+        for sentinel in ("_FillValue", "missing_value"):
+            if sentinel in detail_dataset.elevation.attrs:
+                dz = np.where(dz == detail_dataset.elevation.attrs[sentinel], np.nan, dz)
+        if holes is not None:
+            inside_holes = np.array([holes.covers(Point(x, y)) for x, y in zip(dx, dy)])
+            if np.any(inside_holes & np.isfinite(dz)):
+                raise ValueError("Finite detail samples contradict explicit holes")
+        attrs = base_dataset.attrs.copy()
+        history = json.loads(attrs.get("merge_domains", "[]"))
+        history.append({"scope": mapping(scope), "holes": mapping(holes) if holes is not None else None})
+        attrs["merge_domains"] = json.dumps(history)
+        dataset = xr.Dataset({"elevation": ("point", np.concatenate((bz[keep], dz)))},
+            coords={"lon": ("point", np.concatenate((bx[keep], dx))),
+                    "lat": ("point", np.concatenate((by[keep], dy)))}, attrs=attrs)
+        return Bathymetry.from_dataset(dataset)
 
-        self._require_grid("merge")
-        self.logger.info("Merging base and detail bathymetry datasets using %s interpolation.", method)
-        interpolated_detail = detail.ds.elevation.interp(
-            lon=self.ds.lon,
-            lat=self.ds.lat,
-            method=method,
-        )
-        merged_elevation = interpolated_detail.combine_first(self.ds.elevation)
-        merged_elevation.attrs = self.ds.elevation.attrs.copy()
-        merged_dataset = self.ds.copy()
-        merged_dataset["elevation"] = merged_elevation
-        result = Bathymetry.from_dataset(
-            merged_dataset,
-            utm_zone_number=self.utm_zone_number,
-            utm_zone_letter=self.utm_zone_letter,
-            source_crs=self.source_crs,
-            name_logger=self.logger.name,
-        )
-        result._log_dataset_summary("Merged dataset")
-        return result
-
-    def _merge_point_detail(self, detail: "Bathymetry") -> "Bathymetry":
-        """Replace base samples inside the detail footprint with original detail points."""
-
-        base_lon, base_lat, base_elevation = self._dataset_as_points(self.ds)
-        detail_lon, detail_lat, detail_elevation = self._dataset_as_points(detail.ds)
-        detail_valid = np.isfinite(detail_lon) & np.isfinite(detail_lat) & np.isfinite(detail_elevation)
-        detail_lon = detail_lon[detail_valid]
-        detail_lat = detail_lat[detail_valid]
-        detail_elevation = detail_elevation[detail_valid]
-        if detail_elevation.size < 3:
-            raise ValueError("At least three finite detail points are required to determine its footprint.")
-
-        detail_coordinates = np.column_stack((detail_lon, detail_lat))
-        unique_coordinates, unique_indices = np.unique(detail_coordinates, axis=0, return_index=True)
-        detail_elevation = detail_elevation[unique_indices]
-        try:
-            footprint = Delaunay(unique_coordinates)
-        except QhullError as error:
-            raise ValueError("The detail points must define a two-dimensional spatial footprint.") from error
-
-        base_coordinates = np.column_stack((base_lon, base_lat))
-        base_valid = np.isfinite(base_lon) & np.isfinite(base_lat) & np.isfinite(base_elevation)
-        inside_detail = np.zeros(base_elevation.size, dtype=bool)
-        inside_detail[base_valid] = footprint.find_simplex(base_coordinates[base_valid]) >= 0
-        keep_base = base_valid & ~inside_detail
-
-        merged_dataset = xr.Dataset(
-            {
-                "elevation": (
-                    "point",
-                    np.concatenate((base_elevation[keep_base], detail_elevation)),
-                    self.ds.elevation.attrs.copy(),
-                )
-            },
-            coords={
-                "lon": ("point", np.concatenate((base_lon[keep_base], unique_coordinates[:, 0]))),
-                "lat": ("point", np.concatenate((base_lat[keep_base], unique_coordinates[:, 1]))),
-            },
-            attrs=self.ds.attrs.copy(),
-        )
-        result = Bathymetry.from_dataset(
-            merged_dataset,
-            utm_zone_number=self.utm_zone_number,
-            utm_zone_letter=self.utm_zone_letter,
-            source_crs=self.source_crs,
-            name_logger=self.logger.name,
-        )
-        result._log_dataset_summary("Merged multiresolution point dataset")
+    def interpolated_grid(self, size_mesh=500, method="linear"):
+        """Return an independent model input; interpolation may fill gaps."""
+        result = Bathymetry.from_dataset(self.ds.copy(deep=True))
+        result.ds.attrs.pop("merge_domains", None)
+        result.to_grid(size_mesh=size_mesh, method=method)
         return result
 
     def plot(
@@ -619,6 +589,26 @@ class Bathymetry:
             return dataset.lon.values, dataset.lat.values, dataset.elevation.values
         lon_mesh, lat_mesh = np.meshgrid(dataset.lon.values, dataset.lat.values)
         return lon_mesh.ravel(), lat_mesh.ravel(), dataset.elevation.values.ravel()
+
+    @staticmethod
+    def _normalize_spatial_dimensions(dataset: xr.Dataset) -> xr.Dataset:
+        """Remove unambiguous singleton dimensions from spatial elevation data."""
+
+        if "elevation" not in dataset:
+            return dataset
+
+        elevation = dataset.elevation
+        spatial_dimensions = {"lat", "lon"} if {"lat", "lon"}.issubset(elevation.dims) else {"point"}
+        extra_dimensions = [dimension for dimension in elevation.dims if dimension not in spatial_dimensions]
+        non_singleton = [dimension for dimension in extra_dimensions if dataset.sizes[dimension] != 1]
+        if non_singleton:
+            return dataset
+        if extra_dimensions:
+            dataset = dataset.squeeze(dim=extra_dimensions, drop=True)
+        if set(dataset.elevation.dims) == {"lat", "lon"}:
+            dataset = dataset.copy()
+            dataset["elevation"] = dataset.elevation.transpose("lat", "lon")
+        return dataset
 
     def _log_dataset_summary(self, prefix: str) -> None:
         """Log concise dataset summary information."""

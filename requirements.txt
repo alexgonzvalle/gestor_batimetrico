@@ -5,3 +5,4 @@ pytest>=8.0
 scipy>=1.11
 utm>=0.7
 xarray>=2023.10
+shapely>=2

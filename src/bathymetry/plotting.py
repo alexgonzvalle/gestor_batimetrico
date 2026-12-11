@@ -166,17 +166,7 @@ def plot_point_bathymetry(
     zmax = max(1.0, zmax)
     levels, _ = build_symmetric_levels_and_colors(zmin, zmax, step_beriles, cmap)
     color_norm = mpl_colors.TwoSlopeNorm(vmin=zmin, vcenter=0.0, vmax=zmax)
-    filled = axis.tricontourf(
-        lon,
-        lat,
-        elevation,
-        levels=levels,
-        cmap=cmap,
-        norm=color_norm,
-        extend="both",
-    )
-    lines = axis.tricontour(lon, lat, elevation, levels=levels, colors=("k",))
-    axis.clabel(lines, lines.levels, fmt=format_meter_label, fontsize=10, colors="w")
+    filled = axis.scatter(lon, lat, c=elevation, cmap=cmap, norm=color_norm, s=2)
     colorbar = axis.figure.colorbar(filled)
     colorbar.set_label("(m)", labelpad=-0.1)
 

@@ -29,37 +29,6 @@ def test_crop_selects_nearest_window(sample_dataset: xr.Dataset) -> None:
     np.testing.assert_allclose(bathymetry.ds.lat.values, np.array([43.0, 43.5, 44.0]))
 
 
-def test_merge_overwrites_only_detail_values(sample_dataset: xr.Dataset) -> None:
-    detail_dataset = xr.Dataset(
-        {"elevation": (["lat", "lon"], np.array([[np.nan, -99.0, np.nan], [np.nan, -88.0, np.nan], [np.nan, np.nan, np.nan]]))},
-        coords={"lon": sample_dataset.lon.values, "lat": sample_dataset.lat.values},
-    )
-
-    base = Bathymetry.from_dataset(sample_dataset.copy())
-    detail = Bathymetry.from_dataset(detail_dataset)
-    merged = base.merge(detail)
-
-    expected = sample_dataset.elevation.values.copy()
-    expected[0, 1] = -99.0
-    expected[1, 1] = -88.0
-    np.testing.assert_allclose(merged.ds.elevation.values, expected, equal_nan=True)
-
-
-def test_merge_interpolates_different_grid_and_preserves_attributes(sample_dataset: xr.Dataset) -> None:
-    sample_dataset.elevation.attrs = {"units": "m", "missing_value": -9999.0}
-    detail_dataset = xr.Dataset(
-        {"elevation": (["lat", "lon"], np.full((2, 2), -99.0))},
-        coords={"lon": [-2.75, -2.25], "lat": [43.25, 43.75]},
-    )
-
-    merged = Bathymetry.from_dataset(sample_dataset).merge(Bathymetry.from_dataset(detail_dataset))
-
-    expected = sample_dataset.elevation.values.copy()
-    expected[1, 1] = -99.0
-    np.testing.assert_allclose(merged.ds.elevation.values, expected)
-    assert merged.ds.elevation.attrs == sample_dataset.elevation.attrs
-
-
 def test_merge_rejects_datasets_without_overlap(sample_dataset: xr.Dataset) -> None:
     detail_dataset = xr.Dataset(
         {"elevation": (["lat", "lon"], np.ones((2, 2)))},
@@ -67,7 +36,7 @@ def test_merge_rejects_datasets_without_overlap(sample_dataset: xr.Dataset) -> N
     )
 
     with pytest.raises(ValueError, match="do not overlap"):
-        Bathymetry.from_dataset(sample_dataset).merge(Bathymetry.from_dataset(detail_dataset))
+        Bathymetry.from_dataset(sample_dataset).merge(Bathymetry.from_dataset(detail_dataset), scope=__import__("shapely.geometry", fromlist=["box"]).box(-2.75,43.25,-2.25,43.75))
 
 
 def test_merge_rejects_incompatible_crs(sample_dataset: xr.Dataset) -> None:
@@ -75,7 +44,7 @@ def test_merge_rejects_incompatible_crs(sample_dataset: xr.Dataset) -> None:
     detail_dataset = sample_dataset.assign_attrs(crs="EPSG:25830")
 
     with pytest.raises(ValueError, match="different CRS"):
-        Bathymetry.from_dataset(base_dataset).merge(Bathymetry.from_dataset(detail_dataset))
+        Bathymetry.from_dataset(base_dataset).merge(Bathymetry.from_dataset(detail_dataset), scope=__import__("shapely.geometry", fromlist=["box"]).box(-2.75,43.25,-2.25,43.75))
 
 
 def test_merge_rejects_invalid_detail_type(sample_dataset: xr.Dataset) -> None:
@@ -92,7 +61,7 @@ def test_merge_preserves_base_extent_and_original_detail_points(sample_dataset: 
         },
     )
 
-    merged = Bathymetry.from_dataset(sample_dataset).merge(Bathymetry.from_dataset(detail_dataset))
+    merged = Bathymetry.from_dataset(sample_dataset).merge(Bathymetry.from_dataset(detail_dataset), scope=__import__("shapely.geometry", fromlist=["box"]).box(-2.75,43.25,-2.25,43.75))
 
     assert merged.ds.elevation.dims == ("point",)
     assert merged.ds.sizes["point"] == 12
@@ -100,7 +69,7 @@ def test_merge_preserves_base_extent_and_original_detail_points(sample_dataset: 
     assert float(merged.ds.lon.max()) == -2.0
     assert float(merged.ds.lat.min()) == 43.0
     assert float(merged.ds.lat.max()) == 44.0
-    np.testing.assert_allclose(merged.ds.elevation.values[-4:], [-100.0, -102.0, -101.0, -103.0])
+    np.testing.assert_allclose(merged.ds.elevation.values[-4:], [-100.0, -101.0, -102.0, -103.0])
     assert -14.0 not in merged.ds.elevation.values
 
 
@@ -114,7 +83,7 @@ def test_merge_accepts_singleton_time_dimension(sample_dataset: xr.Dataset) -> N
         },
     )
 
-    merged = Bathymetry.from_dataset(timed_base).merge(Bathymetry.from_dataset(detail_dataset))
+    merged = Bathymetry.from_dataset(timed_base).merge(Bathymetry.from_dataset(detail_dataset), scope=__import__("shapely.geometry", fromlist=["box"]).box(-2.75,43.25,-2.25,43.75))
 
     assert merged.ds.elevation.dims == ("point",)
     assert merged.ds.sizes["point"] == 12
@@ -131,7 +100,7 @@ def test_merge_rejects_multiple_time_steps(sample_dataset: xr.Dataset) -> None:
     )
 
     with pytest.raises(ValueError, match=r"got \('time', 'lat', 'lon'\)"):
-        Bathymetry.from_dataset(timed_base).merge(Bathymetry.from_dataset(detail_dataset))
+        Bathymetry.from_dataset(timed_base).merge(Bathymetry.from_dataset(detail_dataset), scope=__import__("shapely.geometry", fromlist=["box"]).box(-2.75,43.25,-2.25,43.75))
 
 
 def test_interpolate_to_grid_interpolates_scattered_points() -> None:
